@@ -1,12 +1,14 @@
-use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use std::{fmt, io};
 
 use futures::future::join_all;
 use futures::Future;
 use rand::{thread_rng, Rng, RngCore};
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::Value::Okay;
 use redis::{Client, IntoConnectionInfo, RedisResult, Value};
+use tokio::sync::OnceCell;
 
 const DEFAULT_RETRY_COUNT: u32 = 3;
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(200);
@@ -68,11 +70,37 @@ pub struct LockManager {
     retry_delay: Duration,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct LockManagerInner {
-    /// List of all Redis clients
-    pub servers: Vec<Client>,
+    servers: Vec<RedisServer>,
     quorum: u32,
+}
+
+struct RedisServer {
+    client: Client,
+    connection: OnceCell<ConnectionManager>,
+}
+
+impl fmt::Debug for RedisServer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RedisServer")
+            .finish_non_exhaustive()
+    }
+}
+
+impl RedisServer {
+    async fn connection(&self) -> RedisResult<ConnectionManager> {
+        self.connection
+            .get_or_try_init(|| {
+                ConnectionManager::new_with_config(
+                    self.client.clone(),
+                    ConnectionManagerConfig::new().set_number_of_retries(0),
+                )
+            })
+            .await
+            .cloned()
+    }
 }
 
 /// A distributed lock that can be acquired and released across multiple Redis instances.
@@ -138,7 +166,13 @@ impl LockManager {
 
         LockManager {
             lock_manager_inner: Arc::new(LockManagerInner {
-                servers: clients,
+                servers: clients
+                    .into_iter()
+                    .map(|client| RedisServer {
+                        client,
+                        connection: OnceCell::new(),
+                    })
+                    .collect(),
                 quorum,
             }),
             retry_count: DEFAULT_RETRY_COUNT,
@@ -163,12 +197,12 @@ impl LockManager {
     }
 
     async fn lock_instance(
-        client: &redis::Client,
+        server: &RedisServer,
         resource: &[u8],
         val: Vec<u8>,
         ttl: usize,
     ) -> bool {
-        let mut con = match client.get_multiplexed_async_connection().await {
+        let mut con = match server.connection().await {
             Err(_) => return false,
             Ok(val) => val,
         };
@@ -188,12 +222,12 @@ impl LockManager {
     }
 
     async fn extend_lock_instance(
-        client: &redis::Client,
+        server: &RedisServer,
         resource: &[u8],
         val: &[u8],
         ttl: usize,
     ) -> bool {
-        let mut con = match client.get_multiplexed_async_connection().await {
+        let mut con = match server.connection().await {
             Err(_) => return false,
             Ok(val) => val,
         };
@@ -210,8 +244,8 @@ impl LockManager {
         }
     }
 
-    async fn unlock_instance(client: &redis::Client, resource: &[u8], val: &[u8]) -> bool {
-        let mut con = match client.get_multiplexed_async_connection().await {
+    async fn unlock_instance(server: &RedisServer, resource: &[u8], val: &[u8]) -> bool {
+        let mut con = match server.connection().await {
             Err(_) => return false,
             Ok(val) => val,
         };
@@ -229,13 +263,14 @@ impl LockManager {
         resource: &[u8],
         value: &[u8],
         ttl: usize,
+        attempts: u32,
         lock: T,
     ) -> Result<Lock, LockError>
     where
-        T: Fn(&'a Client) -> Fut,
+        T: Fn(&'a RedisServer) -> Fut,
         Fut: Future<Output = bool>,
     {
-        for _ in 0..self.retry_count {
+        for attempt in 0..attempts {
             let start_time = Instant::now();
             let n = join_all(self.lock_manager_inner.servers.iter().map(&lock))
                 .await
@@ -271,6 +306,9 @@ impl LockManager {
                 .await;
             }
 
+            if attempt + 1 == attempts {
+                break;
+            }
             let retry_delay: u64 = self
                 .retry_delay
                 .as_millis()
@@ -288,8 +326,8 @@ impl LockManager {
         &self,
         resource: &[u8],
     ) -> Result<Option<Vec<u8>>, LockError> {
-        for client in &self.lock_manager_inner.servers {
-            let mut con = match client.get_multiplexed_async_connection().await {
+        for server in &self.lock_manager_inner.servers {
+            let mut con = match server.connection().await {
                 Ok(con) => con,
                 Err(_) => continue, // If connection fails, try the next server
             };
@@ -330,14 +368,29 @@ impl LockManager {
     ///
     /// May return `LockError::TtlTooLarge` if `ttl` is too large.
     pub async fn lock(&self, resource: &[u8], ttl: Duration) -> Result<Lock, LockError> {
+        self.lock_with_attempts(resource, ttl, self.retry_count)
+            .await
+    }
+
+    /// Attempts to acquire a lock once, including cleanup if a quorum was not reached.
+    pub async fn try_lock(&self, resource: &[u8], ttl: Duration) -> Result<Lock, LockError> {
+        self.lock_with_attempts(resource, ttl, 1).await
+    }
+
+    async fn lock_with_attempts(
+        &self,
+        resource: &[u8],
+        ttl: Duration,
+        attempts: u32,
+    ) -> Result<Lock, LockError> {
         let val = self.get_unique_lock_id().map_err(LockError::Io)?;
         let ttl = ttl
             .as_millis()
             .try_into()
             .map_err(|_| LockError::TtlTooLarge)?;
 
-        self.exec_or_retry(resource, &val.clone(), ttl, move |client| {
-            Self::lock_instance(client, resource, val.clone(), ttl)
+        self.exec_or_retry(resource, &val, ttl, attempts, |server| {
+            Self::lock_instance(server, resource, val.clone(), ttl)
         })
         .await
     }
@@ -380,7 +433,7 @@ impl LockManager {
             .try_into()
             .map_err(|_| LockError::TtlTooLarge)?;
 
-        self.exec_or_retry(&lock.resource, &lock.val, ttl, move |client| {
+        self.exec_or_retry(&lock.resource, &lock.val, ttl, self.retry_count, |client| {
             Self::extend_lock_instance(client, &lock.resource, &lock.val, ttl)
         })
         .await
@@ -541,6 +594,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reuses_connection_during_concurrent_contention() -> Result<()> {
+        let (_containers, addresses) = create_clients().await;
+        let client = Client::open(format!("{}/1", addresses[0]))?;
+        let mut observer = client.get_multiplexed_async_connection().await?;
+        redis::cmd("SET")
+            .arg("contended")
+            .arg("owner")
+            .exec_async(&mut observer)
+            .await?;
+
+        let mut read_commands = redis::cmd("INFO");
+        read_commands.arg("commandstats");
+        let commands_before: redis::InfoDict = read_commands.query_async(&mut observer).await?;
+        let manager = LockManager::from_clients(vec![client]);
+        let ttl = Duration::from_secs(10);
+        let contenders = join_all((0..32).map(|_| manager.try_lock(b"contended", ttl))).await;
+        assert!(contenders
+            .into_iter()
+            .all(|result| matches!(result, Err(LockError::Unavailable))));
+        let commands_after: redis::InfoDict = read_commands.query_async(&mut observer).await?;
+        let calls = |stats: &redis::InfoDict, field: &str| -> u64 {
+            let command: String = stats.get(field).unwrap();
+            command
+                .split(',')
+                .next()
+                .unwrap()
+                .strip_prefix("calls=")
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(
+            calls(&commands_after, "cmdstat_set"),
+            calls(&commands_before, "cmdstat_set") + 32,
+        );
+        let owner: String = redis::cmd("GET")
+            .arg("contended")
+            .query_async(&mut observer)
+            .await?;
+        assert_eq!(owner, "owner");
+
+        let lock = manager.try_lock(b"available", ttl).await?;
+        manager.extend(&lock, ttl).await?;
+        manager.unlock(&lock).await;
+        assert!(matches!(
+            manager.is_freed(&lock).await,
+            Err(LockError::RedisKeyNotFound)
+        ));
+
+        let after: redis::InfoDict = read_commands.query_async(&mut observer).await?;
+        assert_eq!(
+            calls(&after, "cmdstat_select"),
+            calls(&commands_before, "cmdstat_select") + 1,
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_lock_direct_unlock_fails() -> Result<()> {
         let (_containers, addresses) = create_clients().await;
 
@@ -562,6 +673,7 @@ mod tests {
 
         let val = rl.get_unique_lock_id()?;
         let mut con = rl.lock_manager_inner.servers[0]
+            .client
             .get_multiplexed_async_connection()
             .await?;
         redis::cmd("SET")
@@ -584,6 +696,7 @@ mod tests {
 
         let val = rl.get_unique_lock_id()?;
         let mut con = rl.lock_manager_inner.servers[0]
+            .client
             .get_multiplexed_async_connection()
             .await?;
 
@@ -609,7 +722,7 @@ mod tests {
         let key = rl.get_unique_lock_id()?;
 
         let val = rl.get_unique_lock_id()?;
-        let mut con = rl.lock_manager_inner.servers[0].get_connection()?;
+        let mut con = rl.lock_manager_inner.servers[0].client.get_connection()?;
         let _: () = redis::cmd("SET")
             .arg(&*key)
             .arg(&*val)
@@ -716,7 +829,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(feature = "tokio-comp")]
+    #[cfg(all(feature = "tokio-comp", feature = "async-std-comp"))]
     #[tokio::test]
     async fn test_lock_raii_does_not_unlock_with_tokio_enabled() -> Result<()> {
         let (_containers, addresses) = create_clients().await;
@@ -979,6 +1092,7 @@ mod tests {
 
         // Ensure Redis key is correctly set and matches the lock value
         let mut con = rl.lock_manager_inner.servers[0]
+            .client
             .get_multiplexed_async_connection()
             .await
             .unwrap();
@@ -1056,6 +1170,7 @@ mod tests {
 
         // Manually delete the key in Redis to simulate it being missing
         let mut con = rl.lock_manager_inner.servers[0]
+            .client
             .get_multiplexed_async_connection()
             .await
             .unwrap();
@@ -1142,6 +1257,7 @@ mod tests {
 
         // Set a different value for the same key to simulate a mismatch
         let mut con = rl.lock_manager_inner.servers[0]
+            .client
             .get_multiplexed_async_connection()
             .await
             .unwrap();
@@ -1176,6 +1292,7 @@ mod tests {
 
         // Manually delete the key in Redis to simulate it being missing
         let mut con = rl.lock_manager_inner.servers[0]
+            .client
             .get_multiplexed_async_connection()
             .await
             .unwrap();
